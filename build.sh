@@ -42,6 +42,10 @@ build_kernel() {
   make -f scripts/Makefile.asm-generic src=asm obj=out/arch/arm64/include/generated/asm srctree=. SRCARCH=arm64 || return 1
 
   make O=out CC="ccache clang-$CLANG_VERSION" chopin_defconfig || return 1
+  # 关键：把源码 sublevel 提到 357，使新内核 uname -r 与机内在跑的 4.14.357-Openela-Hua-gfc959c14c332
+  # 完全一致，/vendor/lib/modules 里那 11 个 .ko 的 vermagic 才能匹配（否则 Wi-Fi/蓝牙/GPS 会掉）
+  sed -i "s/^SUBLEVEL = .*/SUBLEVEL = 357/" Makefile
+  grep -E "^(VERSION|PATCHLEVEL|SUBLEVEL) =" Makefile
   make O=out olddefconfig >/dev/null 2>&1
   sed -i "s|CONFIG_LOCALVERSION=.*|CONFIG_LOCALVERSION=\"-$LV\"|" out/.config
   make O=out olddefconfig >/dev/null 2>&1
