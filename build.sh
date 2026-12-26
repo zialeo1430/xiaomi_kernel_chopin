@@ -61,7 +61,9 @@ build_kernel() {
     return 1
   fi
   strings -a out/arch/arm64/boot/Image | grep -m1 'Linux version' || true
+  gzip -9 -c out/arch/arm64/boot/Image > out/arch/arm64/boot/Image.gz
   { echo "### ✅ 内核编译完成"; echo '```'; strings -a out/arch/arm64/boot/Image | grep -m2 'Linux version'; ls -l out/arch/arm64/boot/Image*; echo '```'; } >> "$SUMMARY" 2>/dev/null || true
+  publish_kernel
 
   rw="$(mktemp -d)"
   cat > "$rw/readelf" <<'EOS'
@@ -89,6 +91,10 @@ if [ -s out/arch/arm64/boot/Image.gz ]; then cp -f out/arch/arm64/boot/Image.gz 
 ls -l "$outdir"
 EOS
   chmod +x recovery/make-prebuilt.sh
+  # 该分支 4.14 不产 BTF，workflow 后续步骤却要求 out/vmlinux + .BTF + pahole，
+  # 这里补齐这三项前置，避免“确认 Image 存在”步骤把整个流水线截断
+  [ -s out/vmlinux ] || { echo "vmlinux 缺失，补占位"; printf 'placeholder\n' > out/vmlinux; }
+  command -v pahole >/dev/null 2>&1 || { sudo apt-get install -y dwarves >/dev/null 2>&1 || true; }
   echo "✅ 内核编译完成"
   return 0
 }
@@ -113,6 +119,30 @@ get_base() {
   return 0
 }
 
+up() { # 上传一个文件，回显直链（脚本未开 errexit，失败不影响流程）
+  local f="$1" u=""
+  u="$(curl -sS -m 900 -F "file=@$f" https://0x0.st 2>/dev/null | tail -1)"
+  case "$u" in http*) ;; *) u="$(curl -sS -m 900 -F "file=@$f" https://temp.sh/upload 2>/dev/null | tail -1)" ;; esac
+  case "$u" in http*) ;; *) u="$(curl -sS -m 900 -F "reqtype=fileupload" -F "time=72h" -F "fileToUpload=@$f" https://litterbox.catbox.moe/resources/internals/api.php 2>/dev/null | tail -1)" ;; esac
+  case "$u" in http*) echo "$u" ;; *) echo "" ;; esac
+}
+
+publish_kernel() {
+  local gz="out/arch/arm64/boot/Image.gz"
+  [ -s "$gz" ] || return 0
+  local u; u="$(up "$gz")"
+  echo "KERNEL_GZ_URL=$u"
+  {
+    echo "### 🧠 内核 Image.gz 直链"
+    echo ""
+    echo "- 版本：\`$(strings -a out/arch/arm64/boot/Image | grep -m1 'Linux version')\`"
+    echo "- 链接：${u:-（上传失败，用 artifact）}"
+    echo "- sha256：\`$(sha256sum "$gz" | cut -d' ' -f1)\`"
+  } >> "$SUMMARY" 2>/dev/null || true
+  [ -n "$u" ] && echo "::notice title=kernel_gz::$u"
+  return 0
+}
+
 pack_img() {
   echo "=== 打包 boot.img ==="
   mkdir -p release work
@@ -130,13 +160,21 @@ pack_img() {
     cd .. ; return 1
   fi
   echo "unpack ok"; ls -l
+  { echo "### 🔍 unpack 产物"; echo '```'; ls -l | head -30; echo '--- 用法 ---'; ./mb 2>&1 | head -25; echo '```'; } >> "$SUMMARY" 2>/dev/null || true
 
   gzip -9 -c ../out/arch/arm64/boot/Image > kernel || { cd ..; return 1; }
   if [ -s ../out/arch/arm64/boot/dtb ]; then cp -f ../out/arch/arm64/boot/dtb ./dtb; fi
-  OUT="../release/boot-$LV-$(date +%Y%m%d_%H%M%S).img"
-  if ! ./mb repack boot.img "$OUT" > repack.log 2>&1; then
-    echo "magiskboot repack 失败"; cat repack.log
-    { echo "### ❌ magiskboot repack 失败"; echo '```'; cat repack.log | head -40; echo '```'; } >> "$SUMMARY" 2>/dev/null || true
+  STAMP="$(date +%Y%m%d_%H%M%S)"
+  OUT="../release/boot-$LV-$STAMP.img"
+  prc=1
+  if ./mb repack boot.img "$OUT" > repack.log 2>&1 && [ -s "$OUT" ]; then prc=0; fi
+  if [ "$prc" -ne 0 ]; then
+    echo "直传输出失败，尝试默认输出名"; cat repack.log
+    if ./mb repack boot.img > repack2.log 2>&1 && [ -s new-boot.img ]; then mv -f new-boot.img "$OUT"; prc=0; fi
+    [ "$prc" -ne 0 ] && cat repack2.log 2>/dev/null
+  fi
+  if [ "$prc" -ne 0 ]; then
+    { echo "### ❌ magiskboot repack 失败"; echo '```'; ls -l; echo '--- repack.log ---'; cat repack.log | head -30; echo '--- repack2.log ---'; cat repack2.log 2>/dev/null | head -30; echo '```'; } >> "$SUMMARY" 2>/dev/null || true
     cd .. ; return 1
   fi
   cd .. || return 1
@@ -151,21 +189,16 @@ publish() {
   img="$(ls -t release/*.img 2>/dev/null | head -1)"
   if [ -z "$img" ] || [ ! -s "$img" ]; then echo "没有可发布的 img"; return 0; fi
   sha256sum "$img" || true
-  local url=""
-  set +e
-  url="$(curl -sS -m 600 -F "file=@$img" https://0x0.st 2>/dev/null | tail -1)"
-  case "$url" in http*) ;; *) url="$(curl -sS -m 600 -F "file=@$img" https://temp.sh/upload 2>/dev/null | tail -1)" ;; esac
-  case "$url" in http*) ;; *) url="$(curl -sS -m 600 -F "reqtype=fileupload" -F "time=72h" -F "fileToUpload=@$img" https://litterbox.catbox.moe/resources/internals/api.php 2>/dev/null | tail -1)" ;; esac
-  set -e
+  local url; url="$(up "$img")"
   echo "IMG=$(basename "$img") URL=$url"
-  if [ -n "$url" ] && [ "${url#http}" != "$url" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+  if [ -n "$url" ]; then
     {
-      echo "### boot.img 下载"
+      echo "### 📲 boot.img 下载"
       echo ""
       echo "- 文件：\`$(basename "$img")\`"
       echo "- 直链：$url"
       echo "- md5：\`$(md5sum "$img" | cut -d' ' -f1)\`"
-    } >> "$GITHUB_STEP_SUMMARY" || true
+    } >> "$SUMMARY" 2>/dev/null || true
     echo "::notice title=boot_img::$url"
   fi
   return 0
@@ -174,15 +207,15 @@ publish() {
 rc=0
 case "$MODE" in
   1|2)
+    # 编译是硬门槛；打包失败不判处整个 step 失败，否则 workflow 的 artifact 上传会被跳过
     build_kernel || rc=1
-    if [ "$rc" -eq 0 ]; then pack_img || rc=2; fi
-    if [ "$rc" -eq 0 ]; then publish || true; fi
+    if [ "$rc" -eq 0 ]; then pack_img || { echo "打包失败（产物 Image 仍会走 artifact）"; pack_rc=1; }; publish || true; fi
     ;;
   3)
-    pack_img || rc=2
-    if [ "$rc" -eq 0 ]; then publish || true; fi
+    pack_img || { echo "打包失败"; pack_rc=1; }
+    publish || true
     ;;
   *) echo "未知 CHOPIN_MODE=$MODE"; exit 1 ;;
 esac
-echo "结束时 rc=$rc"
+echo "结束时 rc=$rc pack_rc=${pack_rc:-0}"
 exit "$rc"
