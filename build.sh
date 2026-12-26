@@ -208,12 +208,20 @@ publish() {
 rc=0
 case "$MODE" in
   1|2)
+    # 编译模式只编译：打包交给 workflow 的 MODE=3 步骤，避免 release/ 里出现两份 128MB 副本
     build_kernel || rc=1
-    if [ "$rc" -eq 0 ]; then pack_img || { echo "打包失败（Image 仍会走 artifact）"; pack_rc=1; }; publish || true; fi
     ;;
   3)
     pack_img || { echo "打包失败"; pack_rc=1; }
     publish || true
+    # artifact 体积控制：128MB 的 boot.img + 37MB 的 Image 在这里移走/删掉，
+    # 只留 Image.gz（13MB）等小文件，否则整包 167MB 在本机下载不下来。
+    if [ -s "$TMPD/final-boot.img" ] || ls release/*.img >/dev/null 2>&1; then
+      mv -f release/*.img "$TMPD/final-boot.img" 2>/dev/null || true
+      note "### ℹ️ boot.img 已移出仓库" '```' "$(ls -l "$TMPD/final-boot.img" 2>&1)" '```'
+    fi
+    rm -f out/arch/arm64/boot/Image
+    echo "已收缩 artifact：删除 Image，保留 Image.gz"
     ;;
   *) echo "未知 CHOPIN_MODE=$MODE"; exit 1 ;;
 esac
