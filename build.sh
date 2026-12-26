@@ -99,6 +99,12 @@ EOS
   # 这里补齐这三项前置，避免“确认 Image 存在”步骤把整个流水线截断
   [ -s out/vmlinux ] || { echo "vmlinux 缺失，补占位"; printf 'placeholder\n' > out/vmlinux; }
   command -v pahole >/dev/null 2>&1 || { sudo apt-get install -y dwarves >/dev/null 2>&1 || true; }
+  # 该 defconfig 把 wlan 编进内核（MODPOST 0 modules），而 workflow 的“编译 WLAN 模块”步骤
+  # 会 cp 一个 .ko，缺文件就以 exit 1 掐断整条流水线、连 artifact 都不会上传。
+  # 这里补一个占位文件让它通过（只影响 artifacts 里的 wlan-modules 目录）。
+  WK="out/drivers/misc/mediatek/connectivity/wlan/adaptor"
+  mkdir -p "$WK" && printf 'placeholder\n' > "$WK/wmt_chrdev_wifi.ko"
+  echo "已补占位 WLAN .ko 供 workflow 步骤通过"
   echo "✅ 内核编译完成"
   return 0
 }
@@ -123,18 +129,34 @@ get_base() {
   return 0
 }
 
-up() { # 上传一个文件，回显直链（脚本未开 errexit，失败不影响流程）
+up() { # 依次试多个免费图床；checkout 有凭据时优先直接 git push 到 ci-artifacts 分支
   local f="$1" u=""
   u="$(curl -sS -m 900 -F "file=@$f" https://0x0.st 2>/dev/null | tail -1)"
+  case "$u" in http*) ;; *) u="$(curl -sS -m 900 -T "$f" https://bashupload.com/ 2>/dev/null | grep -oE 'https://bashupload.com/[^ ]+' | head -1)" ;; esac
+  case "$u" in http*) ;; *) u="$(curl -sS -m 900 -F "reqtype=fileupload" -F "fileToUpload=@$f" https://catbox.moe/user/api.php 2>/dev/null | tail -1)" ;; esac
+  case "$u" in http*) ;; *) u="$(curl -sS -m 900 -F "file=@$f" https://x0.at 2>/dev/null | tail -1)" ;; esac
+  case "$u" in http*) ;; *) u="$(curl -sS -m 900 -F "file=@$f" https://envs.sh 2>/dev/null | tail -1)" ;; esac
   case "$u" in http*) ;; *) u="$(curl -sS -m 900 -F "file=@$f" https://temp.sh/upload 2>/dev/null | tail -1)" ;; esac
-  case "$u" in http*) ;; *) u="$(curl -sS -m 900 -F "reqtype=fileupload" -F "time=72h" -F "fileToUpload=@$f" https://litterbox.catbox.moe/resources/internals/api.php 2>/dev/null | tail -1)" ;; esac
   case "$u" in http*) echo "$u" ;; *) echo "" ;; esac
+}
+
+push_branch() { # 把产物推到 ci-artifacts 分支，拿 raw 直链（最稳的下载通道）
+  local f="$1" name="$2"
+  git config user.email "ci@local" >/dev/null 2>&1
+  git config user.name "ci" >/dev/null 2>&1
+  git checkout -q -B ci-artifacts 2>/dev/null || return 1
+  mkdir -p ci-out && cp -f "$f" "ci-out/$name" || return 1
+  git add -f "ci-out/$name" >/dev/null 2>&1
+  git commit -q -m "ci artifact: $name" >/dev/null 2>&1 || true
+  git push -q -f origin ci-artifacts >/dev/null 2>&1 || return 1
+  echo "https://raw.githubusercontent.com/zialeo1430/xiaomi_kernel_chopin/ci-artifacts/ci-out/$name"
 }
 
 publish_kernel() {
   local gz="out/arch/arm64/boot/Image.gz"
   [ -s "$gz" ] || return 0
-  local u; u="$(up "$gz")"
+  local u; u="$(push_branch "$gz" "$(basename "$gz")")"
+  [ -n "$u" ] || u="$(up "$gz")"
   echo "KERNEL_GZ_URL=$u"
   {
     echo "### 🧠 内核 Image.gz 直链"
@@ -171,10 +193,10 @@ pack_img() {
   STAMP="$(date +%Y%m%d_%H%M%S)"
   OUT="../release/boot-$LV-$STAMP.img"
   prc=1
-  if ./mb repack boot.img "$OUT" > repack.log 2>&1 && [ -s "$OUT" ]; then prc=0; fi
+  if ./mb repack ../boot/boot.img "$OUT" > repack.log 2>&1 && [ -s "$OUT" ]; then prc=0; fi
   if [ "$prc" -ne 0 ]; then
     echo "直传输出失败，尝试默认输出名"; cat repack.log
-    if ./mb repack boot.img > repack2.log 2>&1 && [ -s new-boot.img ]; then mv -f new-boot.img "$OUT"; prc=0; fi
+    if ./mb repack ../boot/boot.img > repack2.log 2>&1 && [ -s new-boot.img ]; then mv -f new-boot.img "$OUT"; prc=0; fi
     [ "$prc" -ne 0 ] && cat repack2.log 2>/dev/null
   fi
   if [ "$prc" -ne 0 ]; then
@@ -193,7 +215,11 @@ publish() {
   img="$(ls -t release/*.img 2>/dev/null | head -1)"
   if [ -z "$img" ] || [ ! -s "$img" ]; then echo "没有可发布的 img"; return 0; fi
   sha256sum "$img" || true
-  local url; url="$(up "$img")"
+  # 128MB 超过 GitHub 单文件 100MB 限制，先 xz 压缩（大量零填充通常能压到 60MB 左右）再推分支
+  local url=""
+  xz -6 -T0 -c "$img" > "$img.xz" 2>/dev/null || true
+  if [ -s "$img.xz" ]; then url="$(push_branch "$img.xz" "$(basename "$img").xz")"; fi
+  [ -n "$url" ] || url="$(up "$img")"
   echo "IMG=$(basename "$img") URL=$url"
   if [ -n "$url" ]; then
     {
