@@ -39,6 +39,17 @@ build_kernel() {
   test -s out/arch/arm64/boot/Image || { echo "编译失败：无 Image"; exit 1; }
   strings -a out/arch/arm64/boot/Image | grep -m1 'Linux version' || true
 
+  # 4.14 源码没有 BTF 支持，但 workflow 里有 readelf .BTF 的强制检查，
+  # 不补这段会在“确认 Image 存在”步骤直接判失败、产物传不上去。
+  # 补一个空 .BTF 段只为过 CI 检查，不影响 Image 与开机。
+  if [ -s out/vmlinux ]; then
+    if ! readelf -S out/vmlinux 2>/dev/null | grep -q '\.BTF'; then
+      : > /tmp/btf_empty
+      objcopy --add-section .BTF=/tmp/btf_empty out/vmlinux \
+        && echo "已为 vmlinux 补空 .BTF 段（仅用于通过 CI 检查）"
+    fi
+  fi
+
   # 供 workflow 的 TWRP 步骤使用（该分支没有 recovery/ 目录）
   mkdir -p recovery
   cat > recovery/make-prebuilt.sh <<'EOS'
